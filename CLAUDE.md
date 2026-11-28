@@ -17,6 +17,10 @@ feedback, deploy e pós-venda), com aprovação humana por clique em dois portõ
 2. **Toda mudança de status é um evento** em `eventos` (entidade, id, quem, quando, de, para, motivo).
 3. **Transições inválidas são bloqueadas no banco** (função `transicionar()` + trigger), não só no código.
 4. **Acíclico dentro de cada etapa.** Sem laços internos escondidos — inclusive no QA.
+   **Única exceção explícita (decidida em 2026-11-28):** na etapa de montagem (`montando`), se o JSON de
+   conteúdo gerado pelo LLM falhar na validação do schema, o worker faz uma nova tentativa técnica dentro
+   da mesma etapa, sem mudar de status. Cada tentativa fica registrada no histórico (`eventos`, com
+   de = para = `montando` e o motivo da falha). Após 3 falhas → `precisa_humano`. Isso não é um ciclo entre etapas.
 5. **Só três ciclos entre etapas, cada um com contador e limite gravados no banco:**
    - negociação: `propostas.degraus_usados` ≤ 2
    - testes: `projetos.tentativas_teste` ≤ 3 (depois → `precisa_humano`)
@@ -39,7 +43,8 @@ feedback, deploy e pós-venda), com aprovação humana por clique em dois portõ
 |---|---|
 | Orquestração comercial | n8n self-hosted (VPS, Docker) |
 | Fábrica | Worker Python (fila no Postgres) |
-| Estado, auth, storage | Supabase, região São Paulo (projeto `dev` e projeto `prod` separados) |
+| Estado, auth, storage | Supabase, região São Paulo: local via CLI (cada dev) + projeto `dev` na nuvem (compartilhado pela dupla) + projeto `prod` separado |
+| Agentes de conversa | serviço Python interno (FastAPI, com token, rede interna do Docker), chamado pelo n8n; não usar nós de IA do n8n |
 | WhatsApp | Cloud API oficial (NUNCA bibliotecas não oficiais / WhatsApp Web) |
 | LLM de vendas/suporte | provedor com DPA e cláusulas-padrão ANPD (definido em `.env`, intercambiável) |
 | LLM de código/textos genéricos | pode ser DeepSeek — NUNCA com dado pessoal no prompt |
@@ -48,7 +53,7 @@ feedback, deploy e pós-venda), com aprovação humana por clique em dois portõ
 | Hospedagem | Cloudflare (Pages até ~100 sites por conta; acima disso Workers Static Assets — o deploy é uma interface `DeployTarget` trocável). Não usar Vercel Hobby (proíbe uso comercial) |
 | Pagamentos | Asaas (cobrança do serviço, NFS-e, mensalidade); checkout dos clientes N3: Mercado Pago ou Stripe (a definir) |
 | QA | Playwright + Lighthouse + capturas de tela |
-| Observabilidade | Langfuse, com dados pessoais mascarados; alertas internos (ver "Operação") |
+| Observabilidade | Langfuse, com dados pessoais mascarados: nuvem gratuita em dev; auto-hospedado na VPS em prod. Alertas internos (ver "Operação") |
 | Painel interno | Next.js simples + Supabase Auth com MFA |
 | Ferramentas de dev | Python com `uv` + `pytest`; Node com `pnpm`; CI no GitHub Actions |
 
@@ -68,7 +73,8 @@ Modelos, provedores e limites de custo devem ser trocáveis por configuração, 
 /painel            painel interno de aprovação (com login)
 /tests/sales_sim   conversas simuladas (inclusive forçar desconto e prompt injection)
 /tests/e2e         ponta a ponta em sandbox
-/docs              commercial_policy.md, LGPD, PROGRESSO.md, DECISOES_PENDENTES.md, RUNBOOK.md
+/docs              commercial_policy.md, PROGRESSO.md, DECISOES_PENDENTES.md, RUNBOOK.md
+/docs/lgpd         registro de operações, teste de balanceamento, RIPD, plano de incidentes, modelo de DPA
 /assets            arquivos de partida já prontos (não editar; copiar para a pasta de destino)
 ```
 
@@ -93,11 +99,11 @@ Qualquer status → `optout`.
 | `pago` | n8n, só após webhook do Asaas (N1: 100%; N2/N3: sinal de 50%) | `coletando_conteudo` |
 | `coletando_conteudo` | Content Agent (via n8n) | `pronto_para_montar` |
 | `pronto_para_montar` | Content Agent / Revision Agent | `montando` |
-| `montando` | Worker (lease) | `montado` |
-| `montado` → `testando` | Worker | `testado` ou `falhou_teste` |
+| `montando` | Worker (lease) | `montado`, ou `precisa_humano` após 3 falhas de validação do JSON (exceção do princípio 4) |
+| `montado` → `testando` | Worker (QA sobre o build local) | `testado` ou `falhou_teste` |
 | `falhou_teste` | Worker | `corrigindo` (se `tentativas_teste` < 3) ou `precisa_humano` |
 | `corrigindo` | Worker / humano | `testando` |
-| `testado` | Worker | `previa_em_aprovacao` (portão 2) |
+| `testado` | Worker: publica a prévia no subdomínio provisório e faz uma checagem rápida da URL | `previa_em_aprovacao` (portão 2); se a checagem falhar → `falhou_teste` |
 | `previa_em_aprovacao` | Painel (humano) ou automático se portão desligado | `previa_enviada` |
 | `previa_enviada` | n8n | `aprovado`, `em_correcao` ou `adicional_proposto` |
 | `em_correcao` | Revision Agent (via n8n) | `pronto_para_montar` (incrementa `rodadas_revisao`) |
@@ -111,9 +117,18 @@ Qualquer status → `optout`.
 | `suspenso` | n8n | `cliente_ativo` ou `encerrado` |
 
 Estados laterais: qualquer status antes de `no_ar` → `cancelado` (só por humano no painel; inclui
-arrependimento de 7 dias do art. 49 do CDC). `precisa_humano` → qualquer status anterior, só pelo painel.
+arrependimento de 7 dias do art. 49 do CDC). `no_ar` / `cliente_ativo` → `cancelado` só dentro de 7 dias
+do aceite (arrependimento), só por humano no painel: o site sai do ar e o reembolso é feito manualmente no Asaas.
+A função `transicionar()` verifica o prazo de 7 dias a partir da data do aceite.
+`precisa_humano` → qualquer status anterior, só pelo painel.
 O site fica em subdomínio provisório até o cliente apontar o domínio; isso é um campo
 (`dominio_configurado`), não um status.
+
+**Pedidos após o `no_ar` (garantia, suporte, mudanças):** não voltam pela máquina de `projetos`.
+Viram linhas numa tabela `solicitacoes` ligada ao projeto (`projeto_id`). Cada uma é classificada pelo
+Revision Agent como correção simples (dentro da garantia) ou adicional (pelo Pricing Engine, com novo `quote_id`).
+O projeto continua em `cliente_ativo`. O detalhamento dos status de `solicitacoes` fica para o bloco que a implementar
+(registrar em DECISOES_PENDENTES antes).
 
 ## Produto e preços
 | Nível | Inclui | Preço inicial | Desconto máx. automático | Piso | Mensalidade |
@@ -134,6 +149,8 @@ O site fica em subdomínio provisório até o cliente apontar o domínio; isso �
 - Mensalidades não recebem desconto automático.
 - Desconto em degraus (máx. 2): 1º degrau = metade do desconto máximo, na 1ª objeção de preço;
   2º degrau = o restante, só para pagamento integral em até 24 h (Pix ou cartão à vista).
+  No N2/N3, o 2º degrau exige pagar 100% no aceite em até 24 h (sem sinal + saldo); nesse caso o projeto
+  não passa por `aguardando_saldo` (`aprovado` → `publicando`).
 - Pagamento: N1 100% no aceite. N2/N3 50% de sinal no aceite e 50% de saldo após aprovação da prévia,
   antes do deploy (padrão sugerido — confirmar em DECISOES_PENDENTES).
 - Todos os valores ficam em `pricing_engine/config.yaml`, não no código.
@@ -177,6 +194,13 @@ Cada agente recebe só os dados de que precisa (minimização) e devolve JSON va
 - Prévia: N1 em 3 dias úteis, N2 em 7, N3 em 10 (contados do recebimento do conteúdo). 2 rodadas de revisão incluídas.
 - Garantia de correção: N1 30 dias; N2/N3 60 dias + suporte na mensalidade.
 - Coleta de conteúdo: lembretes nos dias 2, 5 e 8; no dia 10 segue com conteúdo gerado por IA.
+- **Conteúdo gerado por IA (dia 10 sem material):** textos a partir do escopo, imagens de banco licenciadas, logo em texto.
+  - Usar só fatos informados pelo cliente: nada de inventar anos de experiência, certificações, preços ou números.
+  - Nunca criar depoimentos ou avaliações.
+  - Clínicas: respeitar as regras de publicidade do CFM/CFO.
+  - Marcar no projeto quais trechos foram gerados, para a revisão humana da prévia (portão 2) conferir.
+  - Trocas posteriores de textos, fotos e logo contam como correção simples dentro das 2 rodadas incluídas.
+  - O modelo de contrato deve ter a cláusula correspondente (prazo de 10 dias, conteúdo gerado, trocas como rodada).
 - Proposta: até 2 lembretes em 7 dias; depois `perdida`.
 - Prévia sem resposta: lembretes em 3 e 7 dias; aprovação tácita em 15 dias.
 - Mensalidade atrasada > 30 dias: suspende após dois avisos.
@@ -222,7 +246,7 @@ bater a meta por duas semanas seguidas (≥ 95% propostas aprovadas sem alteraç
   Templates de clínica: campo obrigatório de responsável técnico e registro no conselho; sem promoções de preço.
 
 ## Operação
-- Alertas internos (WhatsApp ou Telegram do time): projeto em `precisa_humano`, item da fila parado > 30 min,
+- Alertas internos (Telegram do time): projeto em `precisa_humano`, item da fila parado > 30 min,
   falha de webhook, limite de custo atingido, portão aguardando > 4 h úteis.
 - Backups diários do banco de produção; restauração testada uma vez por fase.
 - `docs/RUNBOOK.md`: como reiniciar cada serviço, reprocessar um item da fila e reverter um deploy.
@@ -246,6 +270,7 @@ bater a meta por duas semanas seguidas (≥ 95% propostas aprovadas sem alteraç
 - Gateway do checkout N3: Mercado Pago ou Stripe.
 - Momento do saldo de 50% em N2/N3 (padrão sugerido acima).
 - Quem faz as aprovações humanas e prazo de resposta.
-- Domínio, número de WhatsApp verificado + número reserva, VPS.
-- Canal dos alertas internos (WhatsApp ou Telegram).
+- CNPJ, nome da empresa, domínio, número dedicado da API do WhatsApp (é o número do site) + número reserva,
+  provedor da VPS (região São Paulo).
+- Status da tabela `solicitacoes` (pós-`no_ar`).
 - Contrato, termos e política de privacidade (validar com advogado); enquadramento tributário (contador).
