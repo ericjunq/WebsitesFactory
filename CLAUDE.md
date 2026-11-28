@@ -254,6 +254,10 @@ bater a meta por duas semanas seguidas (≥ 95% propostas aprovadas sem alteraç
 ## Regras de trabalho para o Claude Code
 - Segredos só em `.env` (com `.env.example` versionado). **Nunca ler, imprimir ou commitar o `.env`**;
   para saber quais variáveis existem, use o `.env.example`.
+- Decisões de negócio, preço, prazo, contrato, LGPD e qualquer alteração no próprio CLAUDE.md só com minha
+  aprovação explícita. Mudanças de código seguem o fluxo de blocos: testes verdes, commit, pull request e
+  minha revisão antes de ir para a main.
+- Mensagens de commit sem linhas de coautoria (Co-Authored-By) e sem a linha Claude-Session.
 - Antes de cada bloco: mostrar plano, listar arquivos a criar e o que vai precisar de mim (contas, chaves, cliques).
 - Um bloco por vez. Ao fim de cada bloco: rodar os testes, atualizar `docs/PROGRESSO.md`, fazer um commit
   com os testes verdes e PARAR para eu revisar antes do próximo bloco.
